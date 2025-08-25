@@ -1,0 +1,20 @@
+create table public.characters (
+  id uuid not null default gen_random_uuid (),
+  first_name text null,
+  last_name text null,
+  age integer null,
+  description text null,
+  is_anime boolean null,
+  is_new boolean null,
+  is_premium boolean null,
+  has_video boolean null,
+  premium_model_experiment_description text null,
+  white_desktop_premium_model_experiment_image text null,
+  white_mobile_premium_model_experiment_image text null,
+  dark_desktop_premium_model_experiment_image text null,
+  dark_mobile_premium_model_experiment_image text null,
+  video_mobile text null,
+  video_desktop text null,
+  created_at timestamp with time zone null default now(),
+  constraint characters_pkey primary key (id)
+) TABLESPACE pg_default;
