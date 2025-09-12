@@ -1,11 +1,14 @@
 import express from "express";
 import { authenticate } from "../../middleware/authMiddleware.js";
 import { supabase, supabaseAdmin } from "../utils/supabase.js";
+import { buildSystemPrompt, fetchWithRetry, hasJobProcessed, markJobAsProcessed } from "../utils/function.js";
+import { getUserBalance, deductCredits } from "../utils/credits.js";
 import OpenAI from "openai";
 import { getIO } from "../socket.js";
 import axios from "axios";
 import fetch from "node-fetch";
-import { v4 as uuidv4 } from "uuid";
+import sharp from "sharp";
+import { generateImage } from "../utils/imageGenerate.js";
 
 const router = express.Router();
 const openai = new OpenAI({
@@ -14,29 +17,29 @@ const openai = new OpenAI({
 const TTAPI_KEY = process.env.TTAPI_KEY;
 const TTAPIBaseUrl = "https://api.ttapi.io";
 const BASE_URL = process.env.BASE_URL;
-async function getUserBalance(userId) {
-  const { data, error } = await supabase.from("credits_ledger").select("change").eq("user_id", userId);
+const MODEL_LABS_KEY = process.env.MODEL_LABS_KEY;
+const ModelLabsBaseURl = "https://modelslab.com/api/";
+
+async function saveMessage({ user_id, character_id, sender_type, message_type, content, media_url }) {
+  const { data, error } = await supabase
+    .from("messages")
+    .insert([
+      {
+        user_id,
+        character_id,
+        sender_type,
+        message_type,
+        content,
+        media_url: media_url || null,
+      },
+    ])
+    .select("id")
+    .single();
 
   if (error) throw error;
-
-  const balance = data.reduce((sum, row) => sum + (row.change || 0), 0);
-  return balance;
+  return data.id;
 }
 
-async function deductCredits(userId, amount, reason) {
-  const balance = await getUserBalance(userId);
-
-  if (balance < amount) {
-    throw new Error("Insufficient credits");
-  }
-
-  const { error: insertError } = await supabase
-    .from("credits_ledger")
-    .insert([{ user_id: userId, change: -amount, reason }]);
-
-  if (insertError) throw insertError;
-  return balance - amount;
-}
 async function checkNsfwWithOpenAI(prompt) {
   try {
     const response = await openai.moderations.create({
@@ -110,18 +113,23 @@ router.post("/text", authenticate, async (req, res) => {
       .order("created_at", { ascending: true })
       .limit(15);
     if (historyError) throw historyError;
-    const chatHistory = history.map((msg) => ({
-      role: msg.sender_type === "user" ? "user" : "assistant",
-      content: msg.content,
-    }));
+
+    const chatHistory = (history || [])
+      .filter((msg) => msg.content != null)
+      .map((msg) => ({
+        role: msg.sender_type === "user" ? "user" : "assistant",
+        content: String(msg.content),
+      }));
+
     const messages = [
       {
         role: "system",
-        content: `You are roleplaying as the following character:\n\n${character.description}\n\nStay in character at all times. Answer naturally as this character would, not like an AI assistant.`,
+        content: buildSystemPrompt(character) || "You are roleplaying.",
       },
       ...chatHistory,
       { role: "user", content: message },
     ];
+
     const completion = await openai.chat.completions.create({
       model: "gpt-4o-mini",
       messages,
@@ -142,12 +150,16 @@ router.post("/text", authenticate, async (req, res) => {
       message_type: "text",
       content: message,
     });
-    await saveMessage({
+    const charMessageId = await saveMessage({
       user_id: userId,
       character_id,
       sender_type: "character",
       message_type: "text",
       content: fullResponse,
+    });
+    io.to(socketId).emit("message_saved", {
+      sender_type: "character",
+      messageId: charMessageId,
     });
     try {
       const balance = await deductCredits(userId, toDeductAmount, "text is generated");
@@ -190,40 +202,20 @@ router.post("/generate", authenticate, async (req, res) => {
       character_id
     )}&socketId=${encodeURIComponent(socketId)}&userId=${encodeURIComponent(userId)}`;
 
-    const basePrompt = isAnime
-      ? "same face structure, same facial features, same skin tone, same body proportions, same hair style, detailed eyes, anime aesthetic, digital art style"
-      : "detailed skin texture, sharp facial features, same face structure, same skin tone, same body proportions and alignment, professional photography quality";
-
     const cleanMessage = prompt.replace(/^send me a photo\s*/i, "");
-    const finalPrompt = referenceImage
-      ? `${basePrompt} --cref ${referenceImage} --cw 90 --ar 3:4 --v 6.1 --style raw --no text, watermark, multiple people, different face, major changes`
-      : basePrompt;
 
-    const payload = {
-      prompt: `${cleanMessage} ${finalPrompt}`,
-      hookUrl: webhookConfigEndpoint,
-      mode: "fast",
-      getUImages: false,
-    };
+    const responses = await generateImage(cleanMessage, isAnime, referenceImage, webhookConfigEndpoint);
+    for (const resp of responses) {
+      if (resp?.status === "success") {
+        const balance = await deductCredits(userId, toDeductAmount, "image generated");
+        io.to(socketId).emit("balance", balance);
 
-    const response = await axios.post(`${TTAPIBaseUrl}/midjourney/v1/imagine`, payload, {
-      headers: {
-        "TT-API-KEY": TTAPI_KEY,
-        "Content-Type": "application/json",
-      },
-    });
-
-    const data = response.data;
-
-    if (data?.status === "SUCCESS") {
-      const balance = await deductCredits(userId, toDeductAmount, "image generated");
-      io.to(socketId).emit("balance", balance);
-      return res.status(200).json({
-        success: true,
-        taskId: data.data?.task_id,
-        balance,
-        message: "Image is generating.",
-      });
+        return res.status(200).json({
+          success: true,
+          balance,
+          message: "Image is generating.",
+        });
+      }
     }
 
     await saveMessage({
@@ -251,44 +243,40 @@ router.post("/generate", authenticate, async (req, res) => {
 router.post("/webhook", async (req, res) => {
   const io = getIO();
   const body = req.body;
-  const { data, status, message, jobId } = body || {};
+  const { status, output } = body || {};
 
   const characterId = req.query.character_id;
   const socketId = req.query.socketId;
   const userId = req.query.userId;
 
   try {
-    if (status === "SUCCESS" && data?.images?.length > 0) {
-      const finalImageUrl = data.images[0];
+    if (status === "success" && output?.length > 0) {
+      const finalImageUrl = output[0];
 
-      // Fetch and upload to Supabase
-      const response = await fetch(finalImageUrl);
+      const response = await fetchWithRetry(finalImageUrl);
       const buffer = await response.arrayBuffer();
+
       const fileName = `${characterId}/${Date.now()}.png`;
 
-      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
-      if (sessionError) {
-        throw new Error(`Authentication error: ${sessionError.message}`);
-      }
       let uploadError;
       let retries = 3;
 
       while (retries > 0) {
-        const { error: error } = await supabaseAdmin.storage
-          .from("messages-media")
-          .upload(fileName, Buffer.from(buffer), {
-            contentType: "image/png",
-            upsert: true,
-          });
+        const { error } = await supabaseAdmin.storage.from("messages-media").upload(fileName, Buffer.from(buffer), {
+          contentType: "image/png",
+          upsert: true,
+        });
 
         if (!error) {
           uploadError = null;
           break;
         }
         uploadError = error;
+
         if (error.statusCode !== "403") {
           break;
         }
+
         await new Promise((resolve) => setTimeout(resolve, 1000));
         retries--;
       }
@@ -296,14 +284,14 @@ router.post("/webhook", async (req, res) => {
       if (uploadError) {
         throw new Error(`Failed to upload image: ${uploadError.message}`);
       }
+
       const { data: urlData, error: publicUrlError } = supabaseAdmin.storage
         .from("messages-media")
         .getPublicUrl(fileName);
-      if (publicUrlError) {
-        throw publicUrlError;
-      }
+      if (publicUrlError) throw publicUrlError;
 
       const publicUrl = urlData.publicUrl;
+
       await saveMessage({
         user_id: userId,
         character_id: characterId,
@@ -315,13 +303,12 @@ router.post("/webhook", async (req, res) => {
 
       if (socketId) {
         io.to(socketId).emit("imageGenerated", {
-          taskId: jobId,
           imageUrl: publicUrl,
           userId,
         });
         io.to(socketId).emit("done");
       } else {
-        io.emit("imageGenerated", { taskId: jobId, imageUrl: publicUrl });
+        io.emit("imageGenerated", { imageUrl: publicUrl });
         io.emit("done");
       }
     } else {
@@ -332,8 +319,9 @@ router.post("/webhook", async (req, res) => {
         message_type: "text",
         content: "I can't do this. Let's change the topic",
       });
-      io.emit("imageGenerationError", { taskId: jobId, error: "image is not generated" });
+      io.emit("imageGenerationError", { error: "Image not generated" });
     }
+
     res.status(200).json({ received: true });
   } catch (err) {
     res.status(500).json({ error: "Failed in webhook" });
@@ -344,7 +332,9 @@ router.post("/generate-bulk", authenticate, async (req, res) => {
   const io = getIO();
   const userId = req.user.sub;
   const { prompt, referenceImage, numImages, socketId, character_id, isAnime } = req.body;
+
   const toDeductAmount = 5 * numImages;
+
   try {
     if (!prompt || typeof prompt !== "string") {
       return res.status(400).json({ success: false, error: "Prompt is required" });
@@ -352,138 +342,418 @@ router.post("/generate-bulk", authenticate, async (req, res) => {
     if (!numImages || numImages <= 0) {
       return res.status(400).json({ success: false, error: "numImages must be > 0" });
     }
+
     const currentBalance = await getUserBalance(userId);
-    const totalJobs = Math.ceil(numImages / 4);
-    const requiredCredits = totalJobs * toDeductAmount;
-    if (currentBalance < requiredCredits) {
+    if (currentBalance < toDeductAmount) {
       return res.status(402).json({ success: false, error: "Insufficient credits" });
     }
-    const bulkRequestId = uuidv4();
-    const webhookConfigEndpoint = `${BASE_URL}image/bulkImage/webhook?character_id=${encodeURIComponent(
-      character_id
-    )}&socketId=${encodeURIComponent(socketId)}&userId=${encodeURIComponent(userId)}&bulkRequestId=${bulkRequestId}`;
-    const basePrompt = isAnime
-      ? "same face structure, same facial features, same skin tone, same body proportions, same hair style, detailed eyes, anime aesthetic, digital art style"
-      : "detailed skin texture, sharp facial features, same face structure, same skin tone, same body proportions and alignment, professional photography quality";
-    const cleanMessage = prompt.replace(/^send me a photo\s*/i, "") || prompt.replace(/^send me photo\s*/i, "");
-    const finalPrompt = referenceImage
-      ? `${basePrompt} --cref ${referenceImage} --cw 90 --ar 3:4 --v 6.1 --style raw --no text, watermark, multiple people, different face, major changes`
-      : basePrompt;
-    const fullPrompt = `${cleanMessage} ${finalPrompt}`;
-    const allTasks = [];
-    const jobsNeeded = Math.ceil(numImages / 4);
-    for (let i = 0; i < jobsNeeded; i++) {
-      const payload = {
-        prompt: fullPrompt,
-        hookUrl: webhookConfigEndpoint,
-        mode: "fast",
-        getUImages: false,
-      };
-      const response = await axios.post(`${TTAPIBaseUrl}/midjourney/v1/imagine`, payload, {
-        headers: {
-          "TT-API-KEY": TTAPI_KEY,
-          "Content-Type": "application/json",
-        },
-      });
-      const data = response.data;
-      if (data?.status === "SUCCESS") {
-        allTasks.push({ taskId: data.data?.task_id, prompt });
+
+    const cleanMessage = prompt.replace(/^send me a photo\s*/i, "").replace(/^send me photo\s*/i, "");
+    const allImages = [];
+    const uploadedUrls = [];
+
+    const responses = await generateImage(
+      cleanMessage + "different position, different dress",
+      isAnime,
+      referenceImage,
+      "",
+      numImages
+    );
+    responses.forEach((res) => {
+      if (res?.status === "success" || res?.status === "processing") {
+        allImages.push(res.output[0]);
       }
+    });
+
+    for (let i = 0; i < allImages.length; i++) {
+      const imageUrl = allImages[i];
+      const response = await fetchWithRetry(imageUrl);
+      const buffer = await response.arrayBuffer();
+      const fileName = `${character_id}/${Date.now()}-${i}.png`;
+      let uploadError;
+      let retries = 3;
+      while (retries > 0) {
+        const { error } = await supabaseAdmin.storage.from("messages-media").upload(fileName, Buffer.from(buffer), {
+          contentType: "image/png",
+          upsert: true,
+        });
+        if (!error) {
+          uploadError = null;
+          break;
+        }
+        uploadError = error;
+        if (error.statusCode !== "403") break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        retries--;
+      }
+      if (uploadError) {
+        throw new Error(`Failed to upload image: ${uploadError.message}`);
+      }
+      const { data: urlData, error: publicUrlError } = supabaseAdmin.storage
+        .from("messages-media")
+        .getPublicUrl(fileName);
+      if (publicUrlError) throw publicUrlError;
+      const publicUrl = urlData.publicUrl;
+      uploadedUrls.push(publicUrl);
     }
-    const balance = await deductCredits(userId, requiredCredits, `${numImages} images generated in bulk`);
+
+    const balance = await deductCredits(userId, toDeductAmount, `${numImages} bulk images queued`);
     io.to(socketId).emit("balance", balance);
+
     return res.status(200).json({
       success: true,
-      tasks: allTasks,
-      bulkRequestId,
+      imageUrls: allImages,
       balance,
-      message: `Queued ${allTasks.length} MidJourney jobs (~${numImages} images).`,
+      message: `Bulk Images Generated`,
     });
   } catch (error) {
-    io.to(socketId).emit("imageGenerationError", { message: "Bulk image generation failed" });
+    console.error(error);
     return res.status(500).json({ success: false, message: "Bulk image generation failed" });
   }
 });
 
-router.post("/bulkImage/webhook", async (req, res) => {
+router.post("/tts", authenticate, async (req, res) => {
+  const io = getIO();
+  const toDeductAmount = 2;
+  const userId = req.user.sub;
+  const { messageId, socketId } = req.body;
+
+  const DEFAULT_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"; // Replace with your preferred voice
+
+  if (!messageId) {
+    return res.status(400).json({
+      success: false,
+      error: "Missing required field: messageId",
+    });
+  }
+
+  try {
+    const { data: message, error: messageError } = await supabase
+      .from("messages")
+      .select(
+        `
+    id,
+    content,
+    audio_url,
+    character:characters (
+      id,
+      voice_id
+    )
+  `
+      )
+      .eq("id", messageId)
+      .single();
+
+    if (messageError || !message?.content) {
+      console.log(messageError, "erro");
+      throw new Error("Message not found");
+    }
+    const voiceId = message.character?.voice_id || DEFAULT_VOICE_ID;
+    // 2. Return cached audio if exists
+    if (message.audio_url) {
+      return res.json({
+        success: true,
+        audioUrl: message.audio_url,
+        cached: true,
+      });
+    }
+
+    // 3. Check balance
+    const currentBalance = await getUserBalance(userId);
+    if (currentBalance < toDeductAmount) {
+      return res.status(402).json({ error: "Insufficient credits" });
+    }
+
+    const payload = {
+      key: MODEL_LABS_KEY,
+      model_id: "eleven_multilingual_v2",
+      voice_id: voiceId,
+      prompt: message.content,
+    };
+    // 4. Generate TTS
+    const response = await axios.post(`${ModelLabsBaseURl}v7/voice/text-to-speech`, payload);
+
+    if (response.data.status !== "success" || !response.data.output?.length) {
+      throw new Error("TTS generation failed");
+    }
+
+    const audioUrl = response.data.output[0];
+    const audioResp = await axios.get(audioUrl, { responseType: "arraybuffer" });
+    const fileName = `tts/${userId}/${messageId}.mp3`;
+    await supabaseAdmin.storage.from("messages-audio").upload(fileName, audioResp.data, {
+      contentType: "audio/mpeg",
+      upsert: false,
+    });
+    const { data: urlData } = supabaseAdmin.storage.from("messages-audio").getPublicUrl(fileName);
+    const finalAudioUrl = urlData.publicUrl;
+
+    // 7. Deduct credits
+    const balance = await deductCredits(userId, toDeductAmount, "audio generated");
+
+    // 8. Update existing message with audio URL
+    const { data: updatedMessage, error: updateError } = await supabase
+      .from("messages")
+      .update({ audio_url: finalAudioUrl })
+      .eq("id", messageId)
+      .select()
+      .single();
+
+    if (updateError) {
+      throw new Error(`Failed to update message: ${updateError.message}`);
+    }
+    io.to(socketId).emit("balance", balance);
+    res.json({
+      success: true,
+      audioUrl: finalAudioUrl,
+      balance,
+      cached: false,
+      updatedMessage,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error.message,
+      success: false,
+    });
+  }
+});
+
+router.post("/generate-video", authenticate, async (req, res) => {
+  const io = getIO();
+  const toDeductAmount = 15;
+  const userId = req.user.sub;
+  const { referenceImage, socketId, character_id, prompt } = req.body;
+
+  try {
+    const currentBalance = await getUserBalance(userId);
+    if (currentBalance < toDeductAmount) {
+      return res.status(402).json({ success: false, error: "Insufficient credits" });
+    }
+
+    let cleanMessage = "";
+    if (prompt) {
+      await saveMessage({
+        user_id: userId,
+        character_id,
+        sender_type: "user",
+        message_type: "text",
+        content: prompt,
+      });
+      cleanMessage = prompt.replace(/^send me a video\s*/i, "");
+    }
+
+    let imageUrl = referenceImage;
+    if (prompt) {
+      const imageResponses = await generateImage(cleanMessage, false, referenceImage);
+      imageResponses.forEach((resp) => {
+        if (resp?.status === "success" && resp.output?.[0]) {
+          imageUrl = resp.output[0];
+        }
+      });
+    }
+
+    const webhookConfigEndpoint = `${BASE_URL}chat/video/webhook?character_id=${encodeURIComponent(
+      character_id
+    )}&socketId=${encodeURIComponent(socketId)}&userId=${encodeURIComponent(userId)}`;
+
+    const basePrompt = `
+      Cinematic animation of this image, with smooth zoom-in and subtle camera movement,
+      highly detailed, ultra-realistic lighting and shadows, dynamic cinematic style,
+      slight motion blur, vivid colors, epic composition
+    `;
+
+    const payload = {
+      model_id: "seedance-i2v",
+      init_image: imageUrl,
+      prompt: basePrompt + cleanMessage,
+      key: MODEL_LABS_KEY,
+      enhance_prompt: "yes",
+      output_type: "mp4",
+      instant_response: "TRUE",
+      webhook: webhookConfigEndpoint,
+    };
+
+    const response = await axios.post(`${ModelLabsBaseURl}v7/video-fusion/image-to-video`, payload);
+    const data = response.data;
+
+    if (data?.status === "success" || data?.status === "processing") {
+      const balance = await deductCredits(userId, toDeductAmount, "video generated");
+      io.to(socketId).emit("balance", balance);
+      return res.status(200).json({
+        success: true,
+        balance,
+        message: "Video is generating.",
+      });
+    }
+
+    io.to(socketId).emit("videoGenerationError", { message: "Video not generated" });
+    return res.status(500).json({ success: false, message: "Video not generated" });
+  } catch (error) {
+    io.to(socketId).emit("videoGenerationError", { message: "Video not generated" });
+    return res.status(500).json({ success: false, message: "Video not generated" });
+  }
+});
+
+router.post("/video/webhook", async (req, res) => {
   const io = getIO();
   const body = req.body;
-  const { data, status, message, jobId } = body || {};
+  const { status, output, id: jobId, meta } = body || {};
   const characterId = req.query.character_id;
   const socketId = req.query.socketId;
   const userId = req.query.userId;
-  const bulkRequestId = req.query.bulkRequestId;
+
+  res.status(200).json({ received: true, status });
+
+  if (status !== "success") {
+    console.log(`Webhook job ${jobId} not ready yet: ${status}`);
+    return;
+  }
+
   try {
-    if (status === "SUCCESS" && data?.images?.length > 0) {
+    const alreadyProcessed = await hasJobProcessed(jobId);
+    if (alreadyProcessed) {
+      console.log(`Webhook job ${jobId} already processed. Skipping.`);
+      return;
+    }
+
+    const videoUrl = output?.[0];
+    if (!videoUrl) throw new Error("No video output received");
+
+    await markJobAsProcessed(jobId, status);
+    const response = await fetch(videoUrl);
+    if (!response.ok) throw new Error(`Failed to fetch video: ${response.statusText}`);
+    const arrayBuffer = await response.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
+    const fileName = `${characterId}/${Date.now()}.mp4`;
+    const { error: uploadError } = await supabaseAdmin.storage.from("messages-media").upload(fileName, buffer, {
+      contentType: "video/mp4",
+      upsert: true,
+    });
+
+    if (uploadError) throw uploadError;
+
+    const { data: urlData } = supabaseAdmin.storage.from("messages-media").getPublicUrl(fileName);
+
+    const publicUrl = urlData.publicUrl;
+    await saveMessage({
+      user_id: userId,
+      character_id: characterId,
+      sender_type: "character",
+      message_type: "video",
+      media_url: publicUrl,
+      content: null,
+    });
+
+    io.to(socketId).emit("videoGenerated", {
+      taskId: jobId,
+      videoUrl: publicUrl,
+      userId,
+      meta,
+    });
+    io.to(socketId).emit("done");
+  } catch (err) {
+    console.error("Webhook error:", err);
+    io.to(socketId).emit("videoGenerationError", {
+      taskId: jobId,
+      error: err.message,
+    });
+  }
+});
+
+router.post("/create-character/webhook", async (req, res) => {
+  const io = getIO();
+  const { id: jobId, status, output } = req.body || {};
+  const characterId = req.query.character_id;
+  const socketId = req.query.socketId;
+  const userId = req.query.userId;
+
+  try {
+    if (status === "success" && Array.isArray(output) && output.length > 0) {
       const uploadedUrls = [];
-      for (let i = 0; i < data.images.length; i++) {
-        const imageUrl = data.images[i];
-        const response = await fetch(imageUrl);
+      const trainingUrl = [];
+      const resizedRecords = [];
+      const bodyRecords = [];
+
+      for (let i = 0; i < output.length; i++) {
+        const imageUrl = output[i];
+        const response = await fetchWithRetry(imageUrl);
         const buffer = await response.arrayBuffer();
-        const fileName = `${characterId}/${Date.now()}-${i}.png`;
-        let uploadError;
-        let retries = 3;
-        while (retries > 0) {
-          const { error } = await supabaseAdmin.storage.from("messages-media").upload(fileName, Buffer.from(buffer), {
-            contentType: "image/png",
-            upsert: true,
-          });
-          if (!error) {
-            uploadError = null;
-            break;
-          }
-          uploadError = error;
-          if (error.statusCode !== "403") break;
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          retries--;
-        }
-        if (uploadError) {
-          throw new Error(`Failed to upload image: ${uploadError.message}`);
-        }
-        const { data: urlData, error: publicUrlError } = supabaseAdmin.storage
-          .from("messages-media")
-          .getPublicUrl(fileName);
-        if (publicUrlError) throw publicUrlError;
-        const publicUrl = urlData.publicUrl;
-        uploadedUrls.push(publicUrl);
+
+        const basePath = `${characterId}/${Date.now()}-${i}`;
+
+        const thumbnailBuffer = await sharp(buffer).resize(150, 150).png().toBuffer();
+        const mobileBuffer = await sharp(buffer).resize(512, 512).png().toBuffer();
+        const desktopBuffer = await sharp(buffer).resize(1200, 1600).png().toBuffer();
+
+        const uploadFile = async (path, fileBuffer) => {
+          const { error } = await supabaseAdmin.storage
+            .from("messages-media")
+            .upload(path, fileBuffer, { contentType: "image/png", upsert: true });
+
+          if (error) throw error;
+
+          return supabaseAdmin.storage.from("messages-media").getPublicUrl(path).data.publicUrl;
+        };
+
+        const defaultUrl = await uploadFile(`${basePath}-default.png`, buffer);
+        const thumbnailUrl = await uploadFile(`${basePath}-thumbnail.png`, thumbnailBuffer);
+        const mobileUrl = await uploadFile(`${basePath}-mobile.png`, mobileBuffer);
+        const desktopUrl = await uploadFile(`${basePath}-desktop.png`, desktopBuffer);
+
+        uploadedUrls.push(defaultUrl);
+        trainingUrl.push(mobileUrl);
+        trainingUrl.push(defaultUrl);
+
+        resizedRecords.push({
+          character_id: characterId,
+          default_url: defaultUrl,
+          thumbnail: thumbnailUrl,
+          high_resolution_thumbnail: thumbnailUrl,
+          mobile_image: mobileUrl,
+          high_resolution_mobile_image: mobileUrl,
+          desktop_image: desktopUrl,
+          high_resolution_desktop_image: desktopUrl,
+        });
+
+        bodyRecords.push({
+          character_id: characterId,
+          image_url: defaultUrl,
+        });
       }
+
+      await supabase
+        .from("characters")
+        .update({ white_desktop_premium_model_experiment_image: uploadedUrls[0] })
+        .eq("id", characterId);
+
+      if (resizedRecords.length > 0) {
+        await supabase.from("resized_images").insert(resizedRecords);
+      }
+
+      if (bodyRecords.length > 0) {
+        await supabase.from("body_images").insert(bodyRecords);
+      }
+
       if (socketId) {
-        io.to(socketId).emit("bulkImagesGenerated", {
-          bulkRequestId,
+        io.to(socketId).emit("newCharacterImageGenerated", {
           taskId: jobId,
           imageUrls: uploadedUrls,
+          characterId,
           userId,
         });
-        io.to(socketId).emit("done");
       } else {
-        io.emit("bulkImagesGenerated", { bulkRequestId, taskId: jobId, imageUrls: uploadedUrls });
-        io.emit("done");
+        io.emit("newCharacterImageGeneratedError", { taskId: jobId, imageUrls: uploadedUrls });
       }
+
+      res.status(200).json({ received: true });
     } else {
-      io.emit("imageGenerationError", {
-        taskId: jobId,
-        error: "image is not generated",
-      });
+      io.emit("newCharacterImageGeneratedError", { taskId: jobId, error: "image is not generated" });
+      res.status(200).json({ received: true });
     }
-    res.status(200).json({ received: true });
   } catch (err) {
+    console.error("❌ Webhook error:", err);
     res.status(500).json({ error: "Failed in webhook" });
   }
 });
-async function saveMessage({ user_id, character_id, sender_type, message_type, content, media_url }) {
-  const { data, error } = await supabase.from("messages").insert([
-    {
-      user_id,
-      character_id,
-      sender_type,
-      message_type,
-      content,
-      media_url: media_url || null,
-    },
-  ]);
-
-  if (error) throw error;
-  return data;
-}
 
 export default router;

@@ -12,7 +12,6 @@ router.get("/balance", authenticate, async (req, res) => {
     const balance = data.reduce((sum, entry) => sum + entry.change, 0);
     res.json({ balance });
   } catch (error) {
-    console.error(error);
     res.status(500).json({ error: "Failed to fetch balance" });
   }
 });
@@ -41,7 +40,6 @@ router.post("/modify", authenticate, async (req, res) => {
 
     res.json({ balance, success: true });
   } catch (error) {
-    console.error(error);
     return res.status(500).json({ error: error.message });
   }
 });
@@ -58,7 +56,6 @@ router.get("/transaction", authenticate, async (req, res) => {
     if (error) throw error;
     res.json({ data, success: true });
   } catch (error) {
-    console.log(error);
     return res.status(500).json({ error: error.message });
   }
 });

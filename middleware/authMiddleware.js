@@ -8,7 +8,6 @@ export const authenticate = (req, res, next) => {
     req.user = verifyToken(token);
     next();
   } catch (err) {
-    console.log(err);
     res.status(401).json({ message: "Invalid token" });
   }
 };

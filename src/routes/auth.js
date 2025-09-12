@@ -24,7 +24,6 @@ router.post("/register", async (req, res) => {
     if (error) throw error;
     res.json({ message: "User registered successfully", user: data.user });
   } catch (err) {
-    console.log(err);
     if (err) return res.status(400).json({ error: err.message });
   }
 });
@@ -47,7 +46,6 @@ router.post("/login", async (req, res) => {
       refresh_token: data.session.refresh_token,
     });
   } catch (err) {
-    console.error(err);
     return res.status(401).json({ error: err.message || "Login failed" });
   }
 });
@@ -70,8 +68,7 @@ router.post("/refresh-token", async (req, res) => {
       refresh_token: data.session.refresh_token,
       user: data.user,
     });
-  } catch (err) { 
-    console.error(err);
+  } catch (err) {
     res.status(403).json({ error: err.message || "Failed to refresh token" });
   }
 });
